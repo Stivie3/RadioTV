@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Radio y TV de mis ciudades</title>
+<style>
+:root{color-scheme:light;--bg:#e9eef2;--fg:#14283c;--card:#fff;--muted:#526577;--hot:#c8102e}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101c29;--fg:#eef3f7;--card:#1a2a3b;--muted:#a6b6c6;--hot:#ff6b7d}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 "Avenir Next",system-ui,sans-serif;padding:env(safe-area-inset-top) 0 45vh}
+main{max-width:560px;margin:auto;padding:20px 16px}
+h1{font-size:2rem;line-height:1.05;margin:8px 0 18px}
+button,a,input{font:inherit;color:inherit}
+button,input{border:0;background:var(--card);border-radius:8px;padding:10px 6px}
+button{cursor:pointer}
+.tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:10px}
+#mode{grid-template-columns:1fr 1fr}
+.tabs button[aria-pressed=true]{background:var(--fg);color:var(--bg);font-weight:700}
+input{width:100%;padding:12px;margin:4px 0 8px}
+ul{list-style:none;padding:0;margin:0}
+li button{display:block;width:100%;text-align:left;padding:14px;margin-bottom:8px;border-left:5px solid transparent}
+li button[aria-current=true]{border-color:var(--hot)}
+small{display:block;color:var(--muted)}
+footer{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:3px solid var(--hot);padding:10px 16px calc(10px + env(safe-area-inset-bottom));text-align:center}
+video{width:100%;max-width:400px;max-height:28vh;background:#000}
+#now{font-weight:700}
+#toggle{background:var(--fg);color:var(--bg);margin:6px;padding:8px 28px}
+</style>
+</head>
+<body>
+<main>
+<h1>Radio y TV</h1>
+<nav class="tabs" id="mode"></nav>
+<nav class="tabs" id="nav"></nav>
+<input id="search" type="search" placeholder="Buscar…" aria-label="Buscar">
+<small id="count" role="status"></small>
+<ul id="list"></ul>
+</main>
+<footer>
+<video id="media" playsinline controls hidden></video>
+<div id="now">Elige una emisora o canal</div>
+<small id="status" role="status"></small>
+<button id="toggle" hidden>Parar</button>
+<a id="web" target="_blank" rel="noopener" hidden>Abrir enlace</a>
+</footer>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.13/hls.min.js"></script>
+<script>
+// ciudad: país, región en Radio Browser, latitud, longitud, emisoras destacadas
+const CITIES={
+"Boston":["US","Massachusetts",42.36,-71.06,["WBUR","WGBH","WERS","WZLX","Kiss 108"]],
+"New York":["US","New York",40.71,-74.01,["WNYC","WQXR","WFUV","Z100","Hot 97"]],
+"Madrid":["ES","Madrid",40.42,-3.70,["Cadena SER","COPE","Onda Cero","LOS40","Onda Madrid"]],
+"Sevilla":["ES","Sevilla",37.39,-5.98,["Canal Sur Radio","Canal Fiesta","Radio Sevilla","Radiole"]],
+"Barcelona":["ES","Barcelona",41.39,2.17,["Catalunya Radio","RAC1","RAC105","Flaix","beteve"]],
+"Manchester":["GB","Manchester",53.48,-2.24,["BBC Radio Manchester","Hits Radio Manchester","Capital Manchester","Reform Radio","ALL FM"]]};
+const TV={"EE. UU.":/^(usa|us|united states)\b/i,"España":/^spain\b/i,"Reino Unido":/^(uk|united kingdom)\b/i};
+const PLAYLIST="https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8";
+
+const $=id=>document.getElementById(id),media=$("media"),cache={};
+let mode="Radio",city="Boston",country="EE. UU.",items=[],current=null,hls=null,timer,playing=false,token=0,playlist;
+
+async function api(params){
+  const qs=new URLSearchParams({hidebroken:"true",order:"clickcount",reverse:"true",limit:"2000",...params});
+  for(const host of ["all","de1","de2"]){
+    try{
+      const r=await fetch(`https://${host}.api.radio-browser.info/json/stations/search?${qs}`);
+      if(r.ok) return await r.json();
+    }catch(e){}
+  }
+  throw new Error("api");
+}
+const km=(a,b,c,d)=>{const r=Math.PI/180;return 6371*Math.hypot((c-a)*r,(d-b)*r*Math.cos((a+c)*r/2))};
+function tidy(list){
+  const seen=new Set();
+  return list.filter(s=>{const u=s.url_resolved;if(!u?.startsWith("https")||seen.has(u))return false;seen.add(u);return true})
+    .map(s=>({name:s.name.trim(),info:[s.tags.split(",").slice(0,3).join(", "),s.state].filter(Boolean).join(" · "),url:s.url_resolved,hls:!!s.hls,clicks:s.clickcount,web:s.homepage}));
+}
+async function radio(name){
+  if(name==="Todo el país"){
+    const cc=CITIES[city][0];
+    return tidy(await api({countrycode:cc,limit:"5000"}));
+  }
+  const [cc,state,lat,lon,top]=CITIES[name];
+  const results=await Promise.allSettled([
+    api({countrycode:cc,state}),
+    api({countrycode:cc,name}),
+    api({countrycode:cc,geo_lat:lat,geo_long:lon,geo_distance:60000,has_geo_info:"true"})
+      .then(l=>l.filter(s=>km(lat,lon,s.geo_lat,s.geo_long)<=60)),
+    ...top.map(n=>api({countrycode:cc,name:n,limit:"5"}))
+  ]);
+  if(results.every(r=>r.status==="rejected"))throw new Error("api");
+  const all=tidy(results.flatMap(r=>r.value||[]));
+  const star=s=>top.some(n=>s.name.toLowerCase().includes(n.toLowerCase()));
+  return all.sort((a,b)=>star(b)-star(a)||b.clicks-a.clicks);
+}
+async function tv(name){
+  playlist??=fetch(PLAYLIST).then(r=>{if(!r.ok)throw new Error("tv");return r.text()}).catch(e=>{playlist=null;throw e});
+  const out=[];let info=null;
+  for(const line of (await playlist).split("\n").map(l=>l.trim())){
+    if(line.startsWith("#EXTINF"))info=line;
+    else if(info&&line&&!line.startsWith("#")){
+      const group=info.match(/group-title="([^"]*)"/)?.[1]||"";
+      if(TV[name].test(group)&&line.startsWith("https"))
+        out.push({name:info.slice(info.lastIndexOf(",")+1),info:group,url:line,hls:line.includes(".m3u8"),video:true,external:/youtube\.com|youtu\.be|twitch\.tv/.test(line),web:line});
+      info=null;
+    }
+  }
+  return out;
+}
+
+function stop(){clearTimeout(timer);playing=false;if(hls){hls.destroy();hls=null}media.pause();media.removeAttribute("src");media.load()}
+function fail(){stop();$("status").textContent="No se pudo conectar. Puede estar caído o limitado a otro país.";$("toggle").textContent="Reintentar"}
+function play(s){
+  stop();current=s;draw();
+  $("now").textContent=s.name;$("web").href=s.web||"#";$("web").hidden=!s.web;
+  media.hidden=!s.video||s.external;$("toggle").hidden=!!s.external;
+  if(s.external){$("status").textContent="Este canal se ve en su página: toca Abrir enlace.";return}
+  $("status").textContent="Conectando…";$("toggle").textContent="Parar";playing=true;
+  if((s.hls||s.url.includes(".m3u8"))&&!media.canPlayType("application/vnd.apple.mpegurl")&&window.Hls?.isSupported()){
+    hls=new Hls();hls.loadSource(s.url);hls.attachMedia(media);
+    hls.on(Hls.Events.ERROR,(e,d)=>{if(d.fatal)fail()});
+  }else media.src=s.url;
+  media.play().catch(e=>{if(e.name==="NotAllowedError"){clearTimeout(timer);$("status").textContent="Toca Escuchar";$("toggle").textContent="Escuchar";playing=false}});
+  timer=setTimeout(fail,15000);
+}
+media.onplaying=()=>{clearTimeout(timer);playing=true;$("status").textContent="En directo";$("toggle").textContent="Parar"};
+media.onerror=()=>{if(playing&&!hls)fail()};
+$("toggle").onclick=()=>{
+  if(playing){stop();$("status").textContent="Parada";$("toggle").textContent="Escuchar"}
+  else if(current)play(current);
+};
+
+function tabs(el,names,active,pick){
+  el.replaceChildren(...names.map(n=>{const b=document.createElement("button");b.textContent=n;b.setAttribute("aria-pressed",n===active);b.onclick=()=>pick(n);return b}));
+}
+function draw(){
+  const q=$("search").value.toLowerCase(),shown=items.filter(s=>(s.name+" "+s.info).toLowerCase().includes(q));
+  $("count").textContent=shown.length+(mode==="Radio"?" emisoras":" canales · Ⓖ solo en su país · Ⓢ SD · Ⓨ YouTube");
+  $("list").replaceChildren(...shown.slice(0,500).map(s=>{
+    const li=document.createElement("li"),b=document.createElement("button"),d=document.createElement("small");
+    b.textContent=s.name;d.textContent=s.info;b.append(d);b.setAttribute("aria-current",current?.url===s.url);
+    b.onclick=()=>play(s);li.append(b);return li}));
+  if(shown.length>500)$("count").textContent+=" (se muestran 500; usa el buscador)";
+}
+let allOf=null;
+async function load(){
+  const t=++token,isRadio=mode==="Radio";
+  tabs($("mode"),["Radio","TV"],mode,m=>{mode=m;load()});
+  if(isRadio)tabs($("nav"),[...Object.keys(CITIES),"Todo el país"],allOf?"Todo el país":city,n=>{if(n==="Todo el país")allOf=CITIES[city][0];else{allOf=null;city=n}load()});
+  else tabs($("nav"),Object.keys(TV),country,n=>{country=n;load()});
+  const key=isRadio?(allOf?"all-"+allOf:city):"tv-"+country;
+  items=[];$("list").replaceChildren();$("count").textContent="Buscando…";
+  try{
+    cache[key]??=isRadio?radio(allOf?"Todo el país":city):tv(country);
+    const result=await cache[key];
+    if(t!==token)return;
+    items=result;draw();
+  }catch(e){
+    delete cache[key];
+    if(t===token)$("count").textContent="No se pudo cargar la lista. Toca la pestaña para reintentar.";
+  }
+}
+$("search").oninput=draw;
+load();
+</script>
+</body>
+</html>
